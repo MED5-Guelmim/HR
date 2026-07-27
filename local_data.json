@@ -1,0 +1,19 @@
+{
+    "1174998": {
+        "phone": "0661627418",
+        "email": "abdallahiallal2020@gmail.com"
+    },
+    "89340": {
+        "phone": "076400325",
+        "email": "graimezabdeslam@gmail.com"
+    },
+    "_settings": {
+        "theme": "light",
+        "column_visibility": {
+            "CIN": true,
+            "Grade": true,
+            "Function": true,
+            "Discipline": true
+        }
+    }
+}

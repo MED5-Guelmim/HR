@@ -1,0 +1,302 @@
+﻿//  TEMPLATE CREATOR — Visual Preview Mode
+// ═══════════════════════════════════════════════════════════
+
+const PLACEHOLDERS = [
+    { tag: '{{NAME}}', label: '👤 Full Name', color: '#00d2ff' },
+    { tag: '{{PPR}}', label: '🔢 PPR Number', color: '#4facfe' },
+    { tag: '{{CIN}}', label: '🪷 CIN', color: '#7b2ff7' },
+    { tag: '{{GRADE}}', label: '🎓 Grade', color: '#00e676' },
+    { tag: '{{RECRUIT_DATE}}', label: '📅 Recruit Date', color: '#ffab40' },
+    { tag: '{{DISCIPLINE}}', label: '📚 Discipline', color: '#ff6b6b' },
+    { tag: '{{DATE}}', label: '🗓️ Current Date', color: '#90a4ae' },
+];
+
+// The currently-pending text selection (set on mouseup in the preview)
+let creatorPendingSelection = null; // { text: string, color: string }
+
+// Original ArrayBuffer of the imported docx
+let creatorOriginalBuffer = null;
+
+/**
+ * Build the placeholder buttons in the sidebar
+ */
+function buildCreatorPlaceholderButtons() {
+    const container = document.getElementById('ph-buttons');
+    container.innerHTML = '';
+    PLACEHOLDERS.forEach(({ tag, label, color }) => {
+        const btn = document.createElement('button');
+        btn.className = 'ph-btn';
+        btn.id = `ph-btn-${tag.replace(/[{}]/g, '')}`;
+        btn.style.borderColor = color;
+        btn.innerHTML = `${label} <span class="ph-check">✅</span>`;
+        btn.addEventListener('mousedown', e => e.preventDefault()); // keep selection alive
+        btn.addEventListener('click', () => creatorAssignPlaceholder(tag, color));
+        container.appendChild(btn);
+    });
+}
+
+/**
+ * Import and render a .docx file with docx-preview
+ */
+async function creatorImportDocument(file) {
+    const buffer = await file.arrayBuffer();
+    creatorOriginalBuffer = buffer;
+    state.creator.sourceName = file.name;
+    state.creator.replacements = [];
+    creatorPendingSelection = null;
+
+    const container = document.getElementById('creator-preview-container');
+    const statusEl = document.getElementById('creator-status');
+    const selText = document.getElementById('creator-selection-text');
+    const selBar = document.getElementById('creator-selection-bar');
+    const clearBtn = document.getElementById('btn-clear-selection');
+
+    container.innerHTML = '<div class="empty-state" style="height:120px"><div class="loader"></div><div class="loader-text">Rendering document…</div></div>';
+    statusEl.textContent = 'Rendering…';
+
+    try {
+        // Check docx-preview is available (global is 'docx', not 'docxPreview')
+        const renderer = window.docx || window.docxPreview;
+        if (!renderer || typeof renderer.renderAsync !== 'function') {
+            throw new Error('docx-preview library failed to load. Check your internet connection.');
+        }
+
+        // Clear container and render
+        // styleContainer = null → docx-preview scopes its CSS inside the container
+        // (passing document.head would inject global styles that break the app)
+        container.innerHTML = '';
+        await renderer.renderAsync(
+            buffer.slice(0),
+            container,
+            null,             // keep styles scoped inside the preview container
+            {
+                className: 'docx-rendered',
+                inWrapper: true,
+                ignoreWidth: false,   // respect the document's actual page width
+                ignoreHeight: false,
+                ignoreFonts: false,   // use the fonts specified in the docx
+                breakPages: true,
+                useBase64URL: true,    // inline images/fonts as base64
+                renderHeaders: true,
+                renderFooters: true,
+                renderFootnotes: true,
+                experimental: true,    // enables better text/tab measurements
+            }
+        );
+
+        statusEl.textContent = `📄 ${file.name}`;
+        document.getElementById('creator-name-input').value =
+            `template_${file.name.replace(/\.docx$/i, '')}`;
+
+        // Setup text-selection tracking
+        container.addEventListener('mouseup', creatorOnMouseUp);
+        container.addEventListener('touchend', creatorOnMouseUp);
+
+        creatorUpdateSummary();
+        creatorUpdateButtonStates();
+        toast(`تم تحميل المستند: ${file.name}`, 'success');
+        setStatus(`✅ Document loaded: ${file.name}`, 4000);
+
+    } catch (e) {
+        container.innerHTML = `
+            <div class="empty-state">
+                <div class="empty-state-icon">❌</div>
+                <div class="empty-state-title">Render Failed</div>
+                <div class="empty-state-text">${e.message}</div>
+            </div>`;
+        statusEl.textContent = 'Error';
+        toast(`فشل في عرض المستند: ${e.message}`, 'error', 7000);
+        console.error(e);
+    }
+}
+
+/**
+ * Capture text selection from the preview on mouse-up
+ */
+function creatorOnMouseUp() {
+    // Small timeout to let selection stabilize
+    setTimeout(() => {
+        const sel = window.getSelection();
+        const text = sel ? sel.toString().trim() : '';
+
+        const selTextEl = document.getElementById('creator-selection-text');
+        const selBar = document.getElementById('creator-selection-bar');
+        const clearBtn = document.getElementById('btn-clear-selection');
+
+        if (text && text.length > 0 && sel.rangeCount > 0) {
+            creatorPendingSelection = { text, range: sel.getRangeAt(0).cloneRange() };
+            selTextEl.textContent = `"​${text.length > 60 ? text.slice(0, 58) + '…' : text}​"`;
+            selBar.classList.add('has-selection');
+            clearBtn.style.display = '';
+        }
+    }, 30);
+}
+
+/**
+ * Assign a placeholder to the currently-selected text in the preview
+ */
+function creatorAssignPlaceholder(tag, color) {
+    if (!creatorOriginalBuffer) {
+        toast('Import a document first', 'warning'); return;
+    }
+    if (!creatorPendingSelection || !creatorPendingSelection.text) {
+        toast('☝️ Select some text in the document first', 'warning'); return;
+    }
+
+    const { text: originalText, range } = creatorPendingSelection;
+
+    // Remove previous assignment of this placeholder, then add the new one
+    state.creator.replacements = state.creator.replacements.filter(r => r.placeholder !== tag);
+    state.creator.replacements.push({ original: originalText, placeholder: tag, color });
+
+    // Build the highlight badge
+    const phSpan = document.createElement('span');
+    phSpan.className = 'ph-highlight';
+    phSpan.style.background = color;
+    phSpan.style.color = '#fff';
+    phSpan.textContent = tag;
+    phSpan.title = 'Original: "' + originalText.slice(0, 60) + '"';
+    phSpan.dataset.tag = tag;
+    phSpan.dataset.original = originalText;
+
+    let highlighted = false;
+    if (range) {
+        // Strategy 1: surroundContents (selection within one element boundary)
+        try { range.surroundContents(phSpan); highlighted = true; }
+        catch (_) {
+            // Strategy 2: delete & insert (selection crosses element boundaries)
+            try { range.deleteContents(); range.insertNode(phSpan); highlighted = true; }
+            catch (e2) { console.warn('Range highlight failed:', e2); }
+        }
+    }
+    // Strategy 3: text-node walking fallback
+    if (!highlighted) {
+        const previewEl = document.getElementById('creator-preview-container');
+        highlighted = wrapFirstTextOccurrence(previewEl, originalText, tag, color);
+    }
+
+    if (!highlighted) {
+        toast('Could not mark that selection — try selecting a single word or line.', 'warning');
+        state.creator.replacements.pop();
+        return;
+    }
+
+    // Clear selection state
+    creatorPendingSelection = null;
+    document.getElementById('creator-selection-text').textContent = '';
+    document.getElementById('creator-selection-bar').classList.remove('has-selection');
+    document.getElementById('btn-clear-selection').style.display = 'none';
+    window.getSelection()?.removeAllRanges();
+
+    creatorUpdateSummary();
+    creatorUpdateButtonStates();
+    setStatus(`✅ "${originalText.slice(0, 30)}" → ${tag}`, 4000);
+    toast(`تم تعيين: ${tag}`, 'success', 2500);
+}
+
+/**
+ * Find first occurrence of searchText in text nodes under container,
+ * wrap it in a colored ph-highlight span showing the placeholder tag.
+ */
+function wrapFirstTextOccurrence(container, searchText, tag, color) {
+    const walker = document.createTreeWalker(
+        container,
+        NodeFilter.SHOW_TEXT,
+        {
+            acceptNode(node) {
+                // Skip text inside already-highlighted spans
+                if (node.parentNode.classList && node.parentNode.classList.contains('ph-highlight')) {
+                    return NodeFilter.FILTER_REJECT;
+                }
+                return NodeFilter.FILTER_ACCEPT;
+            }
+        }
+    );
+
+    while (walker.nextNode()) {
+        const node = walker.currentNode;
+        const idx = node.textContent.indexOf(searchText);
+        if (idx === -1) continue;
+
+        const before = node.textContent.slice(0, idx);
+        const after = node.textContent.slice(idx + searchText.length);
+
+        const span = document.createElement('span');
+        span.className = 'ph-highlight';
+        span.style.background = color;
+        span.style.color = '#fff';
+        span.textContent = tag;
+        span.title = `Original text: "${searchText}"\nPlaceholder: ${tag}`;
+        span.dataset.tag = tag;
+        span.dataset.original = searchText;
+
+        const parent = node.parentNode;
+        if (before) parent.insertBefore(document.createTextNode(before), node);
+        parent.insertBefore(span, node);
+        if (after) parent.insertBefore(document.createTextNode(after), node);
+        parent.removeChild(node);
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Update the assignment summary panel
+ */
+function creatorUpdateSummary() {
+    const container = document.getElementById('creator-summary');
+    container.innerHTML = '';
+
+    if (state.creator.replacements.length === 0) {
+        container.innerHTML = '<span class="text-dim text-xs" style="padding:4px 8px;display:block">No replacements yet</span>';
+        return;
+    }
+
+    state.creator.replacements.forEach(({ original, placeholder, color }) => {
+        const item = document.createElement('div');
+        item.className = 'summary-item';
+        const display = original.length > 28 ? original.slice(0, 26) + '…' : original;
+        item.innerHTML = `
+            <span class="summary-tag" style="background:${color || 'var(--accent2)'}">${placeholder}</span>
+            <span>← &ldquo;${esc(display)}&rdquo;</span>
+        `;
+        container.appendChild(item);
+    });
+}
+
+/**
+ * Update placeholder button states (used vs available)
+ */
+function creatorUpdateButtonStates() {
+    PLACEHOLDERS.forEach(({ tag, color }) => {
+        const btn = document.getElementById(`ph-btn-${tag.replace(/[{}]/g, '')}`);
+        if (!btn) return;
+        const isUsed = state.creator.replacements.some(r => r.placeholder === tag);
+        btn.classList.toggle('used', isUsed);
+        btn.style.background = isUsed ? color : '';
+        btn.style.color = isUsed ? '#fff' : '';
+        btn.querySelector('.ph-check').style.opacity = isUsed ? '1' : '0';
+    });
+}
+
+/**
+ * Undo the last placeholder assignment
+ */
+function creatorUndoLast() {
+    if (!state.creator.replacements.length) {
+        toast('Nothing to undo', 'info'); return;
+    }
+    const { original, placeholder } = state.creator.replacements.pop();
+
+    // Remove the highlight span and restore original text
+    const container = document.getElementById('creator-preview-container');
+    const span = container.querySelector(`.ph-highlight[data-tag="${placeholder}"]`);
+    if (span) {
+        const textNode = document.createTextNode(original);
+        span.parentNode.replaceChild(textNode, span);
+    }
+
+    creatorUpdateSummary();
+    creatorUpdateButtonStates();
+    toast(`↩️ Undone: ${placeholder} → "${original.slice(0, 30)}"`, 'info');
+}

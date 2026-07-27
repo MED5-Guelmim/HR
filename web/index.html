@@ -1,0 +1,663 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl" data-theme="dark">
+
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description"
+        content="Taalim HR Suite — نظام إدارة الموارد البشرية الاحترافي للمؤسسات التعليمية المغربية. تحميل بيانات XML، إدارة الموظفين، وإنشاء المستندات." />
+    <title>Taalim HR Suite</title>
+    <link rel="stylesheet" href="styles.css" />
+    <link rel="icon"
+        href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚡</text></svg>" />
+
+    <!-- CDN Libraries (with local fallbacks for offline use) -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"
+        onerror="this.onerror=null;this.src='libs/chart.umd.min.js'"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"
+        onerror="this.onerror=null;this.src='libs/jszip.min.js'"></script>
+    <script src="https://cdn.jsdelivr.net/npm/pizzip@3.1.7/dist/pizzip.min.js"
+        onerror="this.onerror=null;this.src='libs/pizzip.min.js'"></script>
+    <script src="https://cdn.jsdelivr.net/npm/docxtemplater@3.49.0/build/docxtemplater.js"
+        onerror="this.onerror=null;this.src='libs/docxtemplater.js'"></script>
+    <script src="https://cdn.jsdelivr.net/npm/xlsx-js-style@1.2.0/dist/xlsx.bundle.js"
+        onerror="this.onerror=null;this.src='libs/xlsx.bundle.js'"></script>
+    <script src="https://unpkg.com/docx-preview@latest/dist/docx-preview.js"
+        onerror="this.onerror=null;this.src='libs/docx-preview.js'"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"
+        onerror="this.onerror=null;this.src='libs/pdf.min.js'"></script>
+</head>
+
+<body>
+    <div id="app">
+
+        <!-- ══ HEADER ══════════════════════════════════════════════ -->
+        <header class="app-header">
+            <a class="app-logo" href="#">
+                <div class="app-logo-icon">⚡</div>
+                <span class="app-logo-text">Taalim HR Suite</span>
+            </a>
+
+            <span class="header-stats" id="header-stats">⏳ لا توجد بيانات محملة</span>
+
+            <div class="header-spacer"></div>
+
+            <button class="header-btn" id="btn-load-xml" title="تحميل ملف تصدير XML الخاص بـ Taalim HR (Ctrl+O)">
+                📂 تحميل XML
+            </button>
+            <button class="header-btn success" id="btn-sync-data" title="جلب البيانات تلقائياً من Taalim HR">
+                🔄 مزامنة تلقائية
+           </button>
+            <button class="header-btn" id="btn-credentials" title="إعدادات بيانات الدخول للمزامنة التلقائية">
+                🔑 بيانات الدخول
+           </button>
+            <button class="header-btn lang-toggle" id="btn-lang-toggle"
+                title="تبديل لغة العرض بين العربية والفرنسية">AR</button>
+            <button class="header-btn theme-toggle" id="btn-theme"
+                title="تبديل الوضع الداكن/الفاتح (Ctrl+T)">🌙</button>
+
+            <!-- Secret clear-data button (Ctrl+Shift+X to reveal) -->
+            <button class="header-btn danger secret-btn" id="btn-clear-data" title="مسح جميع البيانات المحلية"
+                style="display:none">🧹 مسح البيانات</button>
+
+            <!-- Hidden file inputs -->
+            <input type="file" id="xml-file-input" accept=".xml" style="display:none" />
+            <input type="file" id="template-import-input" accept=".docx" style="display:none" />
+            <input type="file" id="batch-template-input" accept=".docx" style="display:none" />
+        </header>
+
+
+        <!-- ══ TAB NAVIGATION ══════════════════════════════════════ -->
+        <nav class="tab-nav" role="tablist">
+            <button class="tab-btn active" data-tab="personnel" id="tab-personnel" role="tab">
+                <span class="tab-icon">👥</span> الموظفون
+            </button>
+            <button class="tab-btn" data-tab="dashboard" id="tab-dashboard" role="tab">
+                <span class="tab-icon">📊</span> لوحة القيادة
+            </button>
+            <button class="tab-btn" data-tab="templates" id="tab-templates" role="tab">
+                <span class="tab-icon">📋</span> القوالب
+            </button>
+            <button class="tab-btn" data-tab="creator" id="tab-creator" role="tab">
+                <span class="tab-icon">🛠️</span> منشئ القوالب
+            </button>
+        </nav>
+
+        <!-- ══ TAB CONTENT ══════════════════════════════════════════ -->
+        <div class="tab-content">
+
+            <!-- ── PERSONNEL TAB ──────────────────────────────────── -->
+            <div class="tab-panel active" id="panel-personnel" role="tabpanel">
+                <div class="personnel-panel">
+
+                    <!-- Toolbar -->
+                    <div class="toolbar">
+                        <div class="search-wrapper">
+                            <input type="text" class="search-input" id="search-input"
+                                placeholder="البحث بالاسم، PPR، أو CIN..." autocomplete="off" spellcheck="false" />
+                            <button class="search-clear" id="search-clear" aria-label="Clear search">✕</button>
+                        </div>
+
+                        <div class="col-picker-wrapper">
+                            <button class="btn btn-ghost" id="btn-columns">⚙ الأعمدة</button>
+                            <div class="col-picker-menu" id="col-picker-menu">
+                                <!-- Populated by JS -->
+                            </div>
+                        </div>
+
+                        <!-- Category filter -->
+                        <select class="form-input category-filter" id="category-filter" title="تصفية حسب الفئة">
+                            <option value="">🔽 كل الفئات</option>
+                            <option value="Teacher">🎓 الأساتذة</option>
+                            <option value="Administration">🏛️ الإدارة</option>
+                            <option value="Support">🔧 الدعم</option>
+                            <option value="Other">📌 أخرى</option>
+                        </select>
+
+                        <div class="toolbar-spacer"></div>
+
+                        <button class="btn btn-purple" id="btn-batch-generate">📄 إنشاء جماعي</button>
+                        <button class="btn btn-success" id="btn-export-excel">📊 تصدير Excel</button>
+                    </div>
+
+                    <!-- Table -->
+                    <div class="table-container glass-card">
+                        <div class="table-scroll" id="table-scroll">
+                            <table id="personnel-table" aria-label="Personnel list">
+                                <thead>
+                                    <tr id="table-head-row">
+                                        <th data-col="ppr" class="col-ppr">PPR</th>
+                                        <th data-col="name" class="col-name">الاسم الكامل</th>
+                                        <th data-col="cin" class="col-cin">CIN</th>
+                                        <th data-col="grade" class="col-grade">الدرجة</th>
+                                        <th data-col="function" class="col-function">الوظيفة</th>
+                                        <th data-col="discipline" class="col-discipline">التخصص</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="table-body">
+                                    <!-- empty state row -->
+                                    <tr id="empty-row">
+                                        <td colspan="6">
+                                            <div class="empty-state">
+                                                <div class="empty-state-icon">📂</div>
+                                                <div class="empty-state-title">لم يتم تحميل أي بيانات</div>
+                                                <div class="empty-state-text">انقر على <strong>تحميل XML</strong> في
+                                                    الأعلى لاستيراد ملف Taalim HR الخاص بك.</div>
+                                            </div>
+                                        </td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+
+                        <!-- Pagination -->
+                        <div class="pagination-bar" id="pagination-bar">
+                            <span class="pagination-info" id="pagination-info">لا توجد سجلات</span>
+                            <label class="flex items-center gap-4 text-sm text-secondary" for="page-size-select">
+                                الصفوف لكل صفحة:
+                                <select class="page-size-select" id="page-size-select">
+                                    <option value="25">25</option>
+                                    <option value="50" selected>50</option>
+                                    <option value="100">100</option>
+                                    <option value="0">الكل</option>
+                                </select>
+                            </label>
+                            <div class="pagination-pages">
+                                <button class="page-btn" id="btn-prev-page" disabled>◀ السابق</button>
+                                <span class="page-indicator" id="page-indicator">صفحة 1 من 1</span>
+                                <button class="page-btn" id="btn-next-page" disabled>التالي ▶</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Action bar -->
+                    <div class="action-bar">
+                        <span class="action-bar-info" id="action-bar-info">ℹ️ اختر موظفاً من الجدول</span>
+                        <div style="flex:1"></div>
+                        <span class="last-loaded-badge" id="last-loaded-badge" style="display:none"></span>
+                        <button class="btn btn-primary" id="btn-view-details" disabled>📋 عرض التفاصيل والإنشاء</button>
+                    </div>
+
+                </div>
+            </div>
+
+            <!-- ── DASHBOARD TAB ──────────────────────────────────── -->
+            <div class="tab-panel" id="panel-dashboard" role="tabpanel">
+                <div class="dashboard-panel">
+                    <div class="stat-cards" id="stat-cards">
+                        <div class="empty-state" style="grid-column:1/-1;height:80px;">
+                            <div class="empty-state-text">قم بتحميل ملف XML لعرض التحليلات</div>
+                        </div>
+                    </div>
+                    <div class="charts-grid">
+                        <div class="chart-card glass-card">
+                            <canvas id="chart-discipline"></canvas>
+                        </div>
+                        <div class="chart-card glass-card">
+                            <canvas id="chart-gender"></canvas>
+                        </div>
+                        <div class="chart-card glass-card">
+                            <canvas id="chart-grades"></canvas>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- ── TEMPLATES TAB ──────────────────────────────────── -->
+            <div class="tab-panel" id="panel-templates" role="tabpanel">
+                <div class="templates-panel">
+
+                    <!-- Left: Template list -->
+                    <div class="tpl-list-card glass-card">
+                        <div class="flex items-center gap-8">
+                            <span style="font-size:18px">📋</span>
+                            <span style="font-size:15px;font-weight:700;color:var(--accent)">مكتبة القوالب</span>
+                        </div>
+                        <div class="tpl-list" id="tpl-list">
+                            <div class="empty-state" style="height:120px">
+                                <div class="empty-state-text">لا توجد قوالب بعد. استورد ملف .docx.</div>
+                            </div>
+                        </div>
+                        <div class="tpl-btn-row">
+                            <button class="btn btn-primary btn-sm" id="btn-import-template">📂 استيراد</button>
+                            <button class="btn btn-ghost btn-sm" id="btn-rename-template">✏️ إعادة تسمية</button>
+                            <button class="btn btn-danger btn-sm" id="btn-delete-template">🗑️ حذف</button>
+                        </div>
+                    </div>
+
+                    <!-- Right: Template preview -->
+                    <div class="tpl-preview-card glass-card">
+                        <div class="flex items-center gap-8">
+                            <span style="font-size:18px">🔍</span>
+                            <span style="font-size:15px;font-weight:700;color:var(--accent)">معاينة القالب</span>
+                        </div>
+
+                        <div class="tpl-info-name" id="tpl-info-name">لم يتم تحديد قالب</div>
+                        <div class="tpl-info-meta" id="tpl-info-meta"></div>
+
+                        <div class="separator"></div>
+
+                        <div class="section-label">📌 المتغيرات المكتشفة</div>
+                        <div class="placeholder-list" id="tpl-placeholders">
+                            <span class="text-dim text-sm" style="padding:6px">اختر قالباً لرؤية المتغيرات</span>
+                        </div>
+
+                        <div class="section-label">📝 نص المستند</div>
+                        <div class="tpl-text-preview scrollable" id="tpl-text-preview">اختر قالباً لمعاينة محتواه.</div>
+                    </div>
+
+                </div>
+            </div>
+
+            <!-- ── TEMPLATE CREATOR TAB ───────────────────────────── -->
+            <div class="tab-panel" id="panel-creator" role="tabpanel">
+                <div class="creator-visual-layout">
+
+                    <!-- Left: PDF Document Preview -->
+                    <div class="creator-preview-card glass-card">
+
+                        <!-- Toolbar -->
+                        <div class="creator-preview-toolbar">
+                            <span class="creator-title">🛠️ منشئ القوالب</span>
+                            <span class="text-dim text-sm" id="creator-status">لم يتم تحميل أي مستند</span>
+                            <button class="btn btn-purple btn-sm" id="btn-creator-import">📂 استيراد مستند</button>
+                        </div>
+
+                        <!-- Text input bar: auto-filled by text selection, or type manually -->
+                        <div class="selection-bar creator-input-bar" id="creator-selection-bar" style="display:none">
+                            <span class="text-dim text-sm" style="white-space:nowrap">✏️ النص:</span>
+                            <input
+                                type="text"
+                                id="creator-text-input"
+                                class="creator-text-field"
+                                placeholder="حدد نصاً في المستند أو اكتبه هنا…"
+                                autocomplete="off"
+                                spellcheck="false"
+                            />
+                            <button class="btn btn-ghost btn-sm" id="btn-creator-clear-input" title="مسح">✕</button>
+                        </div>
+
+                        <!-- Document preview (PDF embed renders here) -->
+                        <div class="creator-preview-container" id="creator-preview-container">
+                            <div class="empty-state" id="creator-empty-state">
+                                <div class="empty-state-icon">📄</div>
+                                <div class="empty-state-title">لا يوجد مستند محمل</div>
+                                <div class="empty-state-text">انقر على <strong>استيراد مستند</strong> لتحميل ملف .docx.<br />سيظهر هنا تماماً كما يبدو في Word.</div>
+                            </div>
+                            <!-- Selection hint shown after PDF loads -->
+                            <div class="pdf-selection-hint" id="pdf-selection-hint" style="display:none">
+                                👆 حدد نصاً في المستند أعلاه لتعيينه كمتغير
+                            </div>
+                        </div>
+
+                    </div>
+
+                    <!-- Right: Placeholder sidebar -->
+                    <div class="creator-sidebar glass-card">
+                        <div class="creator-sidebar-title">🎯 تعيين المتغيرات</div>
+                        <div class="text-sm text-secondary mb-8">
+                            <strong>1.</strong> حدد النص في المستند بالماوس<br>
+                            <strong>2.</strong> انقر على المتغير المناسب أدناه
+                        </div>
+
+                        <div id="ph-buttons" style="display:flex;flex-direction:column;gap:7px;">
+                            <!-- Populated by JS -->
+                        </div>
+
+                        <div class="separator"></div>
+
+                        <div class="section-label">📋 التعيينات</div>
+                        <div class="creator-summary" id="creator-summary">
+                            <span class="text-dim text-xs" style="padding:4px 8px;display:block">لا توجد استبدالات بعد</span>
+                        </div>
+
+                        <button class="btn btn-warning btn-sm" id="btn-creator-undo">↩️ تراجع عن الأخير</button>
+
+                        <div class="separator"></div>
+
+                        <div class="section-label">💾 حفظ القالب</div>
+                        <div class="creator-name-row">
+                            <input type="text" class="creator-name-input" id="creator-name-input"
+                                placeholder="template_name" />
+                            <button class="btn btn-success btn-sm" id="btn-creator-save">✅ حفظ</button>
+                        </div>
+                    </div>
+
+                </div>
+                <!-- Hidden file input for creator -->
+                <input type="file" id="creator-import-input" accept=".docx" style="display:none" />
+            </div>
+
+        </div><!-- /.tab-content -->
+
+        <!-- ══ STATUS BAR ══════════════════════════════════════════ -->
+        <div class="status-bar">
+            <span class="status-bar-msg" id="status-msg">جاهز — استخدم Ctrl+O لتحميل XML، و Ctrl+F للبحث</span>
+            <span class="status-bar-hint">Ctrl+O: تحميل XML &nbsp;|&nbsp; Ctrl+F: بحث &nbsp;|&nbsp; Ctrl+E: تصدير &nbsp;|&nbsp; Ctrl+T: المظهر &nbsp;|&nbsp; ↑↓: تنقل &nbsp;|&nbsp; Enter: تفاصيل</span>
+        </div>
+
+    </div><!-- /#app -->
+
+    <!-- ══ LOADING OVERLAY ═════════════════════════════════════════ -->
+    <div id="loading-overlay">
+        <div class="loader"></div>
+        <div class="loader-text" id="loading-text">جاري التحميل...</div>
+    </div>
+
+    <!-- ══ TOAST CONTAINER ══════════════════════════════════════════ -->
+    <div id="toast-container"></div>
+
+    <!-- ══ MODALS ═══════════════════════════════════════════════════ -->
+
+    <!-- Personnel Details Modal -->
+    <div class="modal-overlay" id="modal-personnel" role="dialog" aria-modal="true"
+        aria-labelledby="modal-personnel-title">
+        <div class="modal" style="width:640px">
+            <div class="modal-header">
+                <span class="modal-title" id="modal-personnel-title">👤 تفاصيل الموظف</span>
+                <span class="modal-ppr" id="modal-personnel-ppr"></span>
+                <button class="modal-close" data-close="modal-personnel" aria-label="Close">✕</button>
+            </div>
+            <div class="modal-body" id="modal-personnel-body">
+                <!-- Populated by JS -->
+            </div>
+            <div class="modal-footer">
+                <div style="flex:1"></div>
+                <!-- Generate section -->
+                <select class="form-input" id="detail-template-select" style="width:200px"></select>
+                <button class="btn btn-warning" id="btn-print-doc" title="طباعة المستند">🖨️ طباعة</button>
+                <button class="btn btn-primary" id="btn-generate-doc">⚡ إنشاء</button>
+                <button class="btn btn-ghost" data-close="modal-personnel">إغلاق</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Edit Save bar (inside personnel modal, toggled) -->
+    <template id="tpl-edit-save-bar">
+        <div class="flex items-center gap-8 mt-8" id="edit-save-row">
+            <button class="btn btn-success" id="btn-save-edits">💾 حفظ التغييرات</button>
+            <button class="btn btn-ghost btn-sm" id="btn-cancel-edit">✕ إلغاء</button>
+        </div>
+    </template>
+
+    <!-- Export Modal -->
+    <div class="modal-overlay" id="modal-export" role="dialog" aria-modal="true" aria-labelledby="modal-export-title">
+        <div class="modal export-modal">
+            <div class="modal-header">
+                <span class="modal-title" id="modal-export-title">📊 تصدير بيانات الموظفين</span>
+                <button class="modal-close" data-close="modal-export" aria-label="Close">✕</button>
+            </div>
+            <div class="modal-body">
+                <div class="export-layout">
+                    <!-- Left col -->
+                    <div style="display:flex;flex-direction:column;gap:16px">
+                        <!-- Language -->
+                        <div>
+                            <div class="export-group-title">🌍 لغة التصدير</div>
+                            <label class="radio-item" style="display:inline-flex;margin-left:12px;">
+                                <input type="radio" name="export-lang" value="ar" checked />
+                                🇸🇦 العربية
+                            </label>
+                            <label class="radio-item" style="display:inline-flex;">
+                                <input type="radio" name="export-lang" value="fr" />
+                                🇫🇷 Français
+                            </label>
+                        </div>
+
+                        <!-- Mode -->
+                        <div>
+                            <div class="export-group-title">🎯 وضع التصدير</div>
+                            <label class="radio-item">
+                                <input type="radio" name="export-mode" value="teacher" id="radio-teacher" checked />
+                                🎓 تلقائي — الأساتذة فقط
+                            </label>
+                            <label class="radio-item">
+                                <input type="radio" name="export-mode" value="admin" id="radio-admin" />
+                                🏛️ تلقائي — الإدارة فقط
+                            </label>
+                            <label class="radio-item">
+                                <input type="radio" name="export-mode" value="manual" id="radio-manual" />
+                                ✋ يدوي — تحديد الموظفين
+                            </label>
+                        </div>
+
+                        <div class="export-count-label" id="export-count-label"
+                            style="font-size:12px;font-weight:700;color:var(--success)"></div>
+
+                        <!-- Columns -->
+                        <div style="flex:1">
+                            <div class="export-group-title" style="display:flex;align-items:center;gap:8px">
+                                📋 الأعمدة المراد تصديرها
+                                <button class="btn btn-ghost btn-sm" id="btn-export-all-cols"
+                                    style="margin-left:auto">الكل</button>
+                                <button class="btn btn-ghost btn-sm" id="btn-export-no-cols">لا شيء</button>
+                            </div>
+                            <div class="export-col-grid" id="export-col-grid">
+                                <!-- Populated by JS -->
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Right col: Preview -->
+                    <div class="export-preview" style="display:flex;flex-direction:column">
+                        <div class="export-preview-header">
+                            <span style="font-size:13px;font-weight:600;color:var(--accent-soft)">👁️ معاينة /
+                                تحديد</span>
+                            <span class="export-count" id="export-record-count"></span>
+                        </div>
+
+                        <div id="export-manual-controls" class="flex items-center gap-8"
+                            style="padding:8px 12px;display:none">
+                            <input type="text" class="export-search" id="export-search"
+                                placeholder="🔍 بحث عن موظفين..." />
+                        </div>
+
+                        <div id="export-manual-btns" style="padding:4px 12px;display:none;gap:8px" class="flex">
+                            <button class="btn btn-success btn-sm" id="btn-check-all-preview">☑ Check الكل</button>
+                            <button class="btn btn-ghost btn-sm" id="btn-uncheck-all-preview">☐ Uncheck الكل</button>
+                        </div>
+
+                        <div class="export-preview-table">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th id="export-check-col" style="display:none;width:30px">✓</th>
+                                        <th>PPR</th>
+                                        <th>الاسم</th>
+                                        <th>الفئة</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="export-preview-body"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-ghost" data-close="modal-export">إلغاء</button>
+                <button class="btn btn-success" id="btn-do-export">📊 تصدير إلى Excel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Batch Generate Modal -->
+    <div class="modal-overlay" id="modal-batch" role="dialog" aria-modal="true">
+        <div class="modal batch-modal">
+            <div class="modal-header" style="background:linear-gradient(135deg,var(--accent2),#a855f7)">
+                <span class="modal-title">📄 إنشاء مستندات جماعي</span>
+                <button class="modal-close" data-close="modal-batch">✕</button>
+            </div>
+            <div class="modal-body" style="display:flex;flex-direction:column;gap:14px">
+                <div class="form-group">
+                    <label class="form-label" for="batch-template-select">القالب</label>
+                    <select class="form-input" id="batch-template-select"></select>
+                </div>
+                <div class="flex items-center gap-8" style="font-size:13px;color:var(--text-secondary)">
+                    <span>📂 تحميل قالب .docx:</span>
+                    <button class="btn btn-ghost btn-sm" id="btn-batch-upload-tpl">تحميل .docx</button>
+                </div>
+                <div class="separator"></div>
+                <div id="batch-scope-info" style="font-size:13px;color:var(--text-secondary);padding:6px 0">
+                    ستتم معالجة جميع الموظفين المحملين البالغ عددهم <strong id="batch-count">0</strong>.
+                </div>
+                <div id="batch-progress-area" style="display:none">
+                    <div class="progress-bar-track">
+                        <div class="progress-bar-fill" id="batch-progress-fill"></div>
+                    </div>
+                    <div class="progress-label" id="batch-progress-label">جاري البدء...</div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-ghost" id="btn-batch-cancel" data-close="modal-batch">إلغاء</button>
+                <button class="btn btn-purple" id="btn-batch-start">🚀 Generate الكل</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Save Data Modal (Arabic) -->
+    <div class="modal-overlay" id="modal-save-data" role="dialog" aria-modal="true">
+        <div class="modal save-data-modal">
+            <div class="modal-header save-data-header">
+                <span class="modal-title" id="save-data-modal-title">💾 حفظ البيانات للاستخدام المستقبلي</span>
+            </div>
+            <div class="modal-body save-data-body">
+                <div class="save-data-icon" id="save-data-icon">📂</div>
+                <div class="save-data-title" id="save-data-title"></div>
+                <div class="save-data-desc" id="save-data-desc">
+                    هل تريد حفظ هذه البيانات بشكل دائم؟<br>
+                    سيتم تحميلها تلقائياً في كل مرة تفتح فيها التطبيق.
+                </div>
+                <div class="save-data-info" id="save-data-info"></div>
+            </div>
+            <div class="modal-footer save-data-footer">
+                <button class="btn btn-ghost" id="btn-save-data-no">لا، شكراً</button>
+                <button class="btn btn-success" id="btn-save-data-yes">✅ نعم، احفظ البيانات</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Print Preview Modal -->
+    <div class="modal-overlay" id="modal-print" role="dialog" aria-modal="true">
+        <div class="modal print-modal">
+            <div class="modal-header" style="background:linear-gradient(135deg,#f59e0b,#d97706)">
+                <span class="modal-title">🖨️ معاينة الطباعة</span>
+                <span class="modal-ppr" id="print-modal-name"></span>
+                <button class="modal-close" data-close="modal-print" aria-label="Close">✕</button>
+            </div>
+            <div class="print-preview-body">
+                <!-- Settings sidebar -->
+                <div class="print-settings-panel">
+                    <div class="print-settings-title">⚙️ إعدادات الطباعة</div>
+
+                    <div class="print-setting-group">
+                        <label class="print-setting-label">القالب</label>
+                        <select class="form-input" id="print-template-select"></select>
+                    </div>
+
+                    <div class="print-setting-group">
+                        <label class="print-setting-label">عدد النسخ</label>
+                        <input type="number" class="form-input" id="print-copies"
+                            value="1" min="1" max="99" style="width:80px" />
+                    </div>
+
+                    <div class="separator"></div>
+
+                    <!-- (info-box removed per user request) -->
+                    <div class="separator"></div>
+
+                    <button class="btn btn-warning" id="btn-do-print"
+                        style="width:100%;justify-content:center;font-size:14px;padding:12px">
+                        🖨️ طباعة الآن
+                    </button>
+                    <button class="btn btn-ghost btn-sm" id="btn-print-save-also"
+                        style="width:100%;justify-content:center;margin-top:6px">
+                        💾 حفظ .docx + طباعة
+                    </button>
+                </div>
+
+                <!-- PDF preview area -->
+                <div class="print-preview-area">
+                    <div class="print-iframe-wrapper" id="print-iframe-wrapper">
+                        <div class="empty-state" style="height:100%">
+                            <div class="loader"></div>
+                            <div class="loader-text">جاري تحويل المستند…</div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Confirm / Alert Modal (generic) -->
+    <div class="modal-overlay" id="modal-confirm" role="dialog" aria-modal="true">
+        <div class="modal" style="width:400px">
+            <div class="modal-header" id="confirm-header"
+                style="background:linear-gradient(135deg,var(--accent),var(--accent-soft))">
+                <span class="modal-title" id="confirm-title">تأكيد</span>
+                <button class="modal-close" data-close="modal-confirm">✕</button>
+            </div>
+            <div class="modal-body">
+                <p id="confirm-message" style="font-size:14px;color:var(--text-primary);line-height:1.6"></p>
+                <input type="text" class="form-input mt-12 w-full" id="confirm-input" style="display:none"
+                    placeholder="" />
+            </div>
+            <div class="modal-footer" id="confirm-footer">
+                <!-- Populated dynamically -->
+            </div>
+        </div>
+    </div>
+
+    <!-- Credentials Modal (for Selenium sync) -->
+    <div class="modal-overlay" id="modal-credentials" role="dialog" aria-modal="true">
+        <div class="modal" style="width:460px">
+            <div class="modal-header"
+                style="background:linear-gradient(135deg,var(--success),#059669)">
+                <span class="modal-title">🔑 بيانات الدخول للمزامنة</span>
+                <button class="modal-close" data-close="modal-credentials" aria-label="Close">✕</button>
+            </div>
+            <div class="modal-body" style="display:flex;flex-direction:column;gap:14px">
+                <div class="text-sm text-secondary" style="line-height:1.6">
+                    أدخل بيانات الدخول الخاصة بك إلى <strong>Taalim HR</strong> ليتم جلب البيانات تلقائياً.
+                    تُحفظ البيانات محلياً على هذا الجهاز فقط ولا تُرسل إلى أي خادم خارجي.
+                </div>
+
+                <div class="form-group">
+                    <label class="form-label" for="cred-username">اسم المستخدم / البريد الإلكتروني</label>
+                    <input type="text" class="form-input" id="cred-username"
+                        placeholder="example@taalim.ma" autocomplete="username" spellcheck="false" />
+                </div>
+
+                <div class="form-group">
+                    <label class="form-label" for="cred-password">كلمة المرور</label>
+                    <div style="position:relative;display:flex;align-items:center;">
+                        <input type="password" class="form-input" id="cred-password"
+                            placeholder="••••••••" autocomplete="current-password"
+                            style="padding-left:38px;width:100%" />
+                        <button type="button" class="cred-toggle-pw" id="cred-toggle-pw"
+                            title="إظهار/إخفاء كلمة المرور"
+                            style="position:absolute;left:8px;background:none;border:none;cursor:pointer;color:var(--text-secondary);font-size:16px;padding:4px 8px">
+                            👁️
+                        </button>
+                    </div>
+                </div>
+
+                <div class="cred-status" id="cred-status" style="display:none"></div>
+
+                <div class="text-xs text-dim" style="line-height:1.5;padding:8px;background:var(--bg-elevated);border-radius:6px">
+                    💡 <strong>ملاحظة:</strong> عند الضغط على زر "المزامنة التلقائية" في الأعلى،
+                    سيتم فتح متصفح Chrome في الخلفية، وتسجيل الدخول، وتحميل ملف XML تلقائياً.
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-danger btn-sm" id="btn-cred-delete" style="margin-left:auto">🗑️ حذف</button>
+                <button class="btn btn-ghost" data-close="modal-credentials">إلغاء</button>
+                <button class="btn btn-success" id="btn-cred-save">💾 حفظ</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Main App Script (module) -->
+    <script type="module" src="app.js"></script>
+</body>
+
+</html>
