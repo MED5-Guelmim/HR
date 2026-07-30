@@ -387,7 +387,7 @@ function hideLoading() {
     document.getElementById('loading-overlay').classList.remove('show');
 }
 
-// ══════════════════════════���════════════════════════════════
+// ══════════════════════════�����════════════════════════════════
 //  MODALS
 // ═══════════════════════════════════════════════════════════
 
@@ -2192,19 +2192,16 @@ async function _extractTextFromDocx(buffer) {
         const paraElements = doc.getElementsByTagName('w:p');
 
         for (const para of paraElements) {
-            // Skip nested paragraphs (tables/text boxes) — their text is already
-            // collected by their own w:p element, and counting it twice made the
-            // displayed text diverge from the document.
-            if (para.parentNode && para.parentNode.closest
-                && para.parentNode.closest('w\\:p')) {
-                continue;
-            }
+            // Skip nested paragraphs (inside tables / text boxes). Their text is
+            // already gathered by the outer w:p, and counting it twice made the
+            // displayed text diverge from the real document.
+            if (_hasAncestorTag(para.parentNode, 'w:p')) continue;
 
             let text = '';
             const textElements = para.getElementsByTagName('w:t');
             for (const t of textElements) {
-                // Ignore field instruction codes, they are not body text.
-                if (t.parentNode && t.parentNode.nodeName === 'w:instrText') continue;
+                // Ignore deleted tracked-change text; it is not visible content.
+                if (_hasAncestorTag(t, 'w:del', para)) continue;
                 text += t.textContent || '';
             }
 
@@ -3590,7 +3587,7 @@ async function creatorSaveTemplate() {
             await showConfirm({
                 title: '⚠️ بعض المتغيرات لم تُطبَّق',
                 message:
-                    `تم حفظ القالب، لكن لم يتم العثور على النص الأصلي للمتغيرات التالية ` +
+                    `تم حفظ القالب، لك�� لم يتم العثور على النص الأصلي للمتغيرات التالية ` +
                     `داخل المستند:<br><br><strong>${unmatched.join('، ')}</strong><br><br>` +
                     `أعد تحديد النص لهذه المتغيرات ثم احفظ مرة أخرى.`,
                 buttons: [{ label: 'حسناً', value: 'ok' }],
