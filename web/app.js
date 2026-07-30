@@ -1,4 +1,4 @@
-﻿/**
+/**
  * app.js — Taalim HR Suite Core Application Logic
  * Mirrors all Python TaalimHRApp functionality for the browser.
  */
@@ -387,7 +387,7 @@ function hideLoading() {
     document.getElementById('loading-overlay').classList.remove('show');
 }
 
-// ═══════════════════════════════════════════════════════════
+// ══════════════════════════���════════════════════════════════
 //  MODALS
 // ═══════════════════════════════════════════════════════════
 
@@ -1841,9 +1841,70 @@ let creatorOriginalBuffer = null;
 // Text captured from the user's selection in the preview
 let creatorPendingText = '';
 
-// Track words that have been assigned to variables (for change highlighting)
-// Key: word text, Value: { tag, color }
+// Track words that have been assigned to variables (for change highlighting).
+// Keyed by `${paragraphIndex}:${tokenIndex}` — NOT by the word's text. Keying by
+// text meant that assigning one occurrence of a common word like "المؤسسة"
+// highlighted every other occurrence in the document too.
 let _creatorAssignedWordsMap = new Map();
+
+// The exact paragraph strings extracted from the DOCX, in render order.
+// Selections are resolved by slicing these, so the text handed to the backend is
+// byte-identical to what is in the document.
+let _creatorParagraphs = [];
+
+// ── Arabic-aware text normalization ───────────────────────────────────────────
+// Mirrors normalize_for_match() in main.py. Both sides must agree, otherwise the
+// frontend reports a match that the backend cannot find (or vice-versa).
+
+// Bidi controls, joiners and tatweel. Word scatters these through Arabic runs and
+// the user cannot possibly reproduce them by selecting text.
+// Two variants: the global one is for .replace(), the non-global one for .test()
+// (a global regex keeps lastIndex between calls and would skip characters).
+const INVISIBLE_CHARS_CLASS = '[\\u200B\\u200C\\u200D\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069\\u061C\\uFEFF\\u0640]';
+const INVISIBLE_CHARS_RE      = new RegExp(INVISIBLE_CHARS_CLASS, 'g');
+const INVISIBLE_CHARS_TEST_RE = new RegExp(INVISIBLE_CHARS_CLASS);
+
+// Arabic harakat / combining marks (fatha, damma, shadda, sukun, ...)
+const COMBINING_MARKS_CLASS = '[\\u0300-\\u036F\\u064B-\\u065F\\u0670\\u06D6-\\u06ED\\u08D3-\\u08FF]';
+const COMBINING_MARKS_RE      = new RegExp(COMBINING_MARKS_CLASS, 'g');
+const COMBINING_MARKS_TEST_RE = new RegExp(COMBINING_MARKS_CLASS);
+
+const ARABIC_SCRIPT_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/;
+const LATIN_SCRIPT_RE  = /[A-Za-z\u00C0-\u024F]/;
+
+/**
+ * Strip characters that are invisible but break exact matching.
+ * Used on text extracted from the DOCX before it is displayed, so that what the
+ * user sees and selects is what actually gets sent to the backend.
+ */
+function stripInvisible(text) {
+    return (text || '').replace(INVISIBLE_CHARS_RE, '');
+}
+
+/**
+ * Normalize text for comparison only (never for storage/display).
+ * Folds presentation forms, drops harakat, collapses whitespace, casefolds Latin.
+ */
+function normalizeForMatch(text) {
+    let out = (text || '').normalize('NFKC');
+    out = out.replace(INVISIBLE_CHARS_RE, '');
+    out = out.replace(COMBINING_MARKS_RE, '');
+    out = out.replace(/[\s\u00A0]+/g, ' ');
+    return out.trim().toLowerCase();
+}
+
+/**
+ * Decide the base direction of a single paragraph by first strong character.
+ * Applied per paragraph rather than per document, so a bilingual attestation
+ * lays out each line the way Word does instead of forcing one direction on all.
+ */
+function detectParagraphDirection(text) {
+    for (const ch of stripInvisible(text)) {
+        if (ARABIC_SCRIPT_RE.test(ch)) return 'rtl';
+        if (LATIN_SCRIPT_RE.test(ch))  return 'ltr';
+    }
+    return 'rtl';
+}
 
 function buildCreatorPlaceholderButtons() {
     const container = document.getElementById('ph-buttons');
@@ -1955,6 +2016,7 @@ async function _creatorRenderDualView(buffer, filename, container, statusEl) {
 
         // Step 2: Extract text from DOCX for interactive rendering
         const docxText = await _extractTextFromDocx(buffer);
+        _creatorParagraphs = docxText;
         const textDirection = _detectTextDirection(docxText);
 
         // Step 3: Build single-panel view with toggle
@@ -2130,11 +2192,26 @@ async function _extractTextFromDocx(buffer) {
         const paraElements = doc.getElementsByTagName('w:p');
 
         for (const para of paraElements) {
+            // Skip nested paragraphs (tables/text boxes) — their text is already
+            // collected by their own w:p element, and counting it twice made the
+            // displayed text diverge from the document.
+            if (para.parentNode && para.parentNode.closest
+                && para.parentNode.closest('w\\:p')) {
+                continue;
+            }
+
             let text = '';
             const textElements = para.getElementsByTagName('w:t');
             for (const t of textElements) {
+                // Ignore field instruction codes, they are not body text.
+                if (t.parentNode && t.parentNode.nodeName === 'w:instrText') continue;
                 text += t.textContent || '';
             }
+
+            // Remove bidi marks / tatweel so the rendered text the user selects is
+            // exactly the text the matcher will look for.
+            text = stripInvisible(text);
+
             if (text.trim()) {
                 paragraphs.push(text);
             }
@@ -2148,20 +2225,30 @@ async function _extractTextFromDocx(buffer) {
 }
 
 /**
- * Detect text direction based on Arabic character presence.
+ * Document-level direction, used only for the container's base direction.
+ * Individual paragraphs get their own direction via detectParagraphDirection().
  */
 function _detectTextDirection(paragraphs) {
-    const arabicPattern = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/;
     for (const para of paragraphs) {
-        if (arabicPattern.test(para)) {
-            return 'rtl';
-        }
+        const dir = detectParagraphDirection(para);
+        if (dir === 'rtl') return 'rtl';
     }
     return 'ltr';
 }
 
+// Token boundaries: whitespace, or a run of punctuation/symbols. Each symbol run
+// becomes its own selectable token so dashes and colons can be included in or
+// excluded from a variable.
+const CREATOR_TOKEN_RE = /(\s+|[،؛,\.:;!?؟()\[\]{}"“”'‘’«»‹›\/\\…—–\-_|]+)/;
+
 /**
  * Render interactive text content with word-by-word spans.
+ *
+ * Every span records charStart/charEnd — its exact character range inside the
+ * paragraph string. Selection text is later produced by slicing the original
+ * paragraph across that range, which is what makes multi-word selection work:
+ * the previous implementation rebuilt the phrase by joining token text with
+ * spaces, so "عبد-الله" came back as "عبد - الله" and matched nothing.
  */
 function _renderInteractiveTextContent(container, paragraphs, direction) {
     container.innerHTML = '';
@@ -2169,49 +2256,64 @@ function _renderInteractiveTextContent(container, paragraphs, direction) {
     container.style.userSelect = 'none';
     container.style.webkitUserSelect = 'none';
 
-    // Regex to split text into words, whitespace, and punctuation/symbols
-    // This ensures punctuation like colons, commas, etc. are separate words
-    const splitRegex = /(\s+|[،,\.:;!?؟()\[\]{}""''«»‹›\/\\…—–\-]+)/;
-
     paragraphs.forEach((paraText, paraIndex) => {
         const paraEl = document.createElement('div');
         paraEl.className = 'creator-text-paragraph';
         paraEl.dataset.paragraphIndex = paraIndex;
 
-        const tokens = paraText.split(splitRegex);
+        // Per-paragraph direction keeps mixed Arabic/French documents readable.
+        const paraDir = detectParagraphDirection(paraText);
+        paraEl.dir = paraDir;
+        paraEl.style.textAlign = paraDir === 'rtl' ? 'right' : 'left';
+
+        const tokens = paraText.split(CREATOR_TOKEN_RE);
+        let cursor = 0;
 
         tokens.forEach((token, tokenIndex) => {
             if (!token) return;
-            
+
+            const charStart = cursor;
+            cursor += token.length;
+
             if (/^\s+$/.test(token)) {
-                // Whitespace - add as text node
+                // Whitespace stays a bare text node — it is never selectable on
+                // its own, but it IS part of the sliced range between two words.
                 paraEl.appendChild(document.createTextNode(token));
-            } else if (token) {
-                // Word or punctuation - add as span
-                const span = document.createElement('span');
-                span.className = 'creator-word';
-                span.textContent = token;
-                span.dataset.tokenIndex = tokenIndex;
-                span.dataset.wordIndex = tokenIndex;
-                span.dataset.paragraphIndex = paraIndex;
-                
-                // Check if this word has been assigned to a variable
-                const assignment = _creatorAssignedWordsMap.get(token.trim());
-                if (assignment) {
-                    // Check if it's the full name placeholder
-                    if (assignment.tag === '{{NAME}}') {
-                        span.classList.add('ph-fullname');
-                    } else {
-                        span.classList.add('ph-defined');
-                        span.style.setProperty('--var-color', assignment.color);
-                        span.style.outline = `2px solid ${assignment.color}`;
-                        span.style.outlineOffset = '1px';
-                        span.style.borderRadius = '3px';
-                    }
-                }
-                
-                paraEl.appendChild(span);
+                return;
             }
+
+            const span = document.createElement('span');
+            span.className = 'creator-word';
+            span.textContent = token;
+            span.dataset.tokenIndex = tokenIndex;
+            span.dataset.wordIndex = tokenIndex;
+            span.dataset.paragraphIndex = paraIndex;
+            span.dataset.charStart = charStart;
+            span.dataset.charEnd = charStart + token.length;
+
+            // A Latin/numeric token inside an RTL paragraph must be isolated or
+            // the bidi algorithm reorders it against neighbouring punctuation
+            // (e.g. "PPR : 1234567" rendering as "1234567 : PPR").
+            if (paraDir === 'rtl' && !ARABIC_SCRIPT_RE.test(token)) {
+                span.style.unicodeBidi = 'isolate';
+                span.dir = 'ltr';
+            }
+
+            const assignment = _creatorAssignedWordsMap.get(`${paraIndex}:${tokenIndex}`);
+            if (assignment) {
+                if (assignment.tag === '{{NAME}}') {
+                    span.classList.add('ph-fullname');
+                } else {
+                    span.classList.add('ph-defined');
+                    span.style.setProperty('--var-color', assignment.color);
+                    span.style.outline = `2px solid ${assignment.color}`;
+                    span.style.outlineOffset = '1px';
+                    span.style.borderRadius = '3px';
+                }
+                span.dataset.tag = assignment.tag;
+            }
+
+            paraEl.appendChild(span);
         });
 
         container.appendChild(paraEl);
@@ -2336,21 +2438,42 @@ function _addWordToSelection(wordEl) {
         element: wordEl,
         text: wordEl.textContent || '',
         paragraphIndex: parseInt(wordEl.dataset.paragraphIndex || '0'),
-        wordIndex: parseInt(wordEl.dataset.wordIndex || '0')
+        wordIndex: parseInt(wordEl.dataset.wordIndex || '0'),
+        charStart: parseInt(wordEl.dataset.charStart ?? 'NaN'),
+        charEnd: parseInt(wordEl.dataset.charEnd ?? 'NaN'),
     });
 
     wordEl.classList.add('custom-selected');
 }
 
+/**
+ * Select every token between two spans.
+ *
+ * Selection is clamped to the anchor's paragraph. A placeholder replaces text
+ * inside a single Word paragraph, so allowing a selection to span paragraphs
+ * produced a phrase that could never be found in the document.
+ */
 function _selectWordsInRange(startEl, endEl) {
     const container = document.getElementById('creator-text-workspace');
     if (!container) return;
 
-    const allWords = Array.from(container.querySelectorAll('.creator-word'));
-    const startIdx = allWords.indexOf(startEl);
-    const endIdx = allWords.indexOf(endEl);
+    const paraIndex = startEl.dataset.paragraphIndex;
 
-    if (startIdx === -1 || endIdx === -1) return;
+    // Restrict candidates to the anchor paragraph.
+    const paraEl = startEl.closest('.creator-text-paragraph');
+    const scope = paraEl || container;
+    const allWords = Array.from(scope.querySelectorAll('.creator-word'));
+
+    const startIdx = allWords.indexOf(startEl);
+    // If the drag wandered into another paragraph, clamp to this paragraph's edge.
+    let endIdx = allWords.indexOf(endEl);
+    if (endIdx === -1) {
+        if (endEl.dataset.paragraphIndex === paraIndex) return;
+        const wandering = parseInt(endEl.dataset.paragraphIndex || '0');
+        endIdx = wandering > parseInt(paraIndex || '0') ? allWords.length - 1 : 0;
+    }
+
+    if (startIdx === -1) return;
 
     const [fromIdx, toIdx] = startIdx <= endIdx
         ? [startIdx, endIdx]
@@ -2385,43 +2508,44 @@ function _clearSelection() {
     creatorPendingText = '';
 }
 
-function _updateSelectionInput() {
-    const selectedWords = _dualViewState.selectedWords;
-    let combinedText;
-    
-    if (selectedWords.length === 0) {
-        combinedText = '';
-    } else if (selectedWords.length === 1) {
-        // Single word - use directly
-        combinedText = selectedWords[0].text;
-    } else {
-        // Multiple words - preserve original text structure
-        // Get the text from first to last selected element, preserving original separators
-        const firstEl = selectedWords[0].element;
-        const lastEl = selectedWords[selectedWords.length - 1].element;
-        
-        // Get all text nodes/elements between first and last
-        const container = firstEl.closest('.creator-text-paragraph');
-        if (container) {
-            // Walk through siblings from first to last
-            let current = firstEl;
-            let textParts = [];
-            while (current) {
-                if (current.nodeType === Node.TEXT_NODE) {
-                    textParts.push(current.textContent);
-                } else if (current.classList?.contains('creator-word')) {
-                    textParts.push(current.textContent);
-                }
-                if (current === lastEl) break;
-                current = current.nextSibling;
-            }
-            combinedText = textParts.join('');
-        } else {
-            // Fallback: join with spaces
-            combinedText = selectedWords.map(w => w.text).join(' ');
-        }
+/**
+ * Build the exact document text covered by the current selection.
+ *
+ * Resolves the selection to a character range inside the source paragraph and
+ * slices it, so the result is byte-identical to the document — including
+ * hyphens, colons and internal spacing. Returns '' if nothing is selected.
+ */
+function _getExactSelectionText() {
+    const selected = _dualViewState.selectedWords || [];
+    if (selected.length === 0) return '';
+
+    // Selection is constrained to one paragraph (see _selectWordsInRange), so
+    // every entry shares a paragraphIndex.
+    const paraIndex = selected[0].paragraphIndex;
+    const paraText = _creatorParagraphs[paraIndex];
+
+    if (typeof paraText !== 'string') {
+        // Defensive fallback: concatenate token text with no invented spaces.
+        return selected.map(w => w.text).join('');
     }
-    
+
+    let start = Infinity;
+    let end = -1;
+    for (const w of selected) {
+        if (Number.isFinite(w.charStart)) start = Math.min(start, w.charStart);
+        if (Number.isFinite(w.charEnd))   end   = Math.max(end, w.charEnd);
+    }
+
+    if (!Number.isFinite(start) || end < 0) {
+        return selected.map(w => w.text).join('');
+    }
+
+    return paraText.slice(start, end);
+}
+
+function _updateSelectionInput() {
+    const combinedText = _getExactSelectionText();
+
     const inp = document.getElementById('creator-text-input');
     if (inp) {
         inp.value = combinedText;
@@ -2437,6 +2561,7 @@ function _updateSelectionInput() {
 async function _creatorRenderInteractiveText(buffer, filename, container, statusEl) {
     try {
         const docxText = await _extractTextFromDocx(buffer);
+        _creatorParagraphs = docxText;
         const textDirection = _detectTextDirection(docxText);
 
         container.innerHTML = `
@@ -2680,7 +2805,22 @@ function _updateSelectionHighlights() {
  * Get combined text from all selected words.
  */
 function _getCombinedSelectionText() {
-    return _selectionState.selectedWords.map(w => w.text).join(' ');
+    // Join with a single space only between tokens that are both alphanumeric.
+    // Punctuation must stay glued to its neighbour, otherwise a hyphenated name
+    // like "عبد-الله" becomes "عبد - الله" and no longer matches the document.
+    const words = _selectionState.selectedWords;
+    let out = '';
+    for (let i = 0; i < words.length; i++) {
+        const cur = words[i].text || '';
+        if (i > 0) {
+            const prev = words[i - 1].text || '';
+            const prevEndsWord = /[\p{L}\p{N}]$/u.test(prev);
+            const curStartsWord = /^[\p{L}\p{N}]/u.test(cur);
+            if (prevEndsWord && curStartsWord) out += ' ';
+        }
+        out += cur;
+    }
+    return out;
 }
 
 /**
@@ -2797,6 +2937,7 @@ function _markWordsAsAssigned(variableName, color) {
         if (!element) return;
         // Remove selection style
         element.classList.remove('word-selected');
+        element.classList.remove('custom-selected');
         element.style.outline = '';
         
         // Add assigned highlight with variable's color
@@ -2824,7 +2965,10 @@ function creatorAssignPlaceholder(tag, color) {
     if (!creatorOriginalBuffer) { toast('استورد مستنداً أولاً', 'warning'); return; }
 
     const inp  = document.getElementById('creator-text-input');
-    const text = (inp ? inp.value.trim() : '') || creatorPendingText.trim();
+    // Prefer the live selection over the input box, and never trim away the
+    // document's own internal spacing — only the outer edges.
+    const selectionText = _getExactSelectionText();
+    const text = (selectionText || (inp ? inp.value : '') || creatorPendingText).trim();
 
     if (!text) {
         toast('حدد نصاً في المستند أو اكتبه في حقل الإدخال أولاً', 'warning');
@@ -2832,30 +2976,34 @@ function creatorAssignPlaceholder(tag, color) {
         return;
     }
 
+    // Verify the text really exists in the document BEFORE reporting success.
+    // The old code always toasted "تم تعيين" even when the phrase could not be
+    // located, which is why assignments silently vanished on save.
+    const needle = normalizeForMatch(text);
+    const found = _creatorParagraphs.some(p => normalizeForMatch(p).includes(needle));
+
+    if (!found) {
+        toast(
+            `⚠️ لم يتم العثور على "${text.slice(0, 40)}" في المستند — لم يتم تعيين ${tag}`,
+            'error',
+            7000
+        );
+        return;
+    }
+
     // Remove previous assignment of this placeholder, then add the new one
     state.creator.replacements = state.creator.replacements.filter(r => r.placeholder !== tag);
     state.creator.replacements.push({ original: text, placeholder: tag, color });
 
-    // Track assigned words for change highlighting (except full name)
-    // Split the text into words to track each word individually
-    const splitRegex = /(\s+|[،,\.:;!?؟()\[\]{}""''«»‹›\/\\…—–\-]+)/;
-    const words = text.split(splitRegex).filter(w => w && w.trim() && !/^\s+$/.test(w));
-    
-    // Only track for highlighting if NOT the full name placeholder
+    // Track the exact tokens that were selected, keyed by position, so only the
+    // selected occurrence is highlighted.
     const isFullName = tag === '{{NAME}}';
-    
-    if (!isFullName && words.length > 0) {
-        // Remove old entries for this tag first
-        for (const [wordKey, entry] of _creatorAssignedWordsMap) {
-            if (entry.tag === tag) {
-                _creatorAssignedWordsMap.delete(wordKey);
-            }
+    if (!isFullName) {
+        for (const [key, entry] of _creatorAssignedWordsMap) {
+            if (entry.tag === tag) _creatorAssignedWordsMap.delete(key);
         }
-        // Add new entries
-        words.forEach(word => {
-            if (word.trim()) {
-                _creatorAssignedWordsMap.set(word.trim(), { tag, color });
-            }
+        (_dualViewState.selectedWords || []).forEach(w => {
+            _creatorAssignedWordsMap.set(`${w.paragraphIndex}:${w.wordIndex}`, { tag, color });
         });
     }
 
@@ -3178,63 +3326,149 @@ function normalizeText(t) {
 }
 
 /**
- * Replace text in Word document XML.
- * Handles single-run case, cross-run (paragraph merge) case,
- * and whitespace differences between PDF selection and DOCX content.
+ * Build a match-friendly projection of `text` plus an index map back into the
+ * original string. JS counterpart of normalize_for_match() in main.py.
+ */
+function _normalizeWithMap(text) {
+    const out = [];
+    const map = [];
+    let prevSpace = false;
+
+    for (let i = 0; i < text.length; i++) {
+        let ch = text[i];
+
+        if (INVISIBLE_CHARS_TEST_RE.test(ch)) continue;
+
+        if (/[\s\u00A0]/.test(ch)) {
+            if (prevSpace) continue;
+            out.push(' ');
+            map.push(i);
+            prevSpace = true;
+            continue;
+        }
+        prevSpace = false;
+
+        const folded = ch.normalize('NFKC');
+        if (folded.length === 1) ch = folded;
+
+        if (COMBINING_MARKS_TEST_RE.test(ch)) continue;
+
+        const lowered = ch.toLowerCase();
+        if (lowered.length === 1) ch = lowered;
+
+        out.push(ch);
+        map.push(i);
+    }
+
+    return { normalized: out.join(''), map };
+}
+
+/**
+ * Collect a paragraph's visible <w:t> nodes plus the flattened text buffer.
+ * Skips field instructions and deleted tracked-change text.
+ */
+function _collectParagraphTextNodes(paraEl) {
+    const nodes = [];
+    const spans = [];
+    let cursor = 0;
+    let full = '';
+
+    const tEls = paraEl.getElementsByTagName('w:t');
+    for (const t of tEls) {
+        let skip = false;
+        let anc = t.parentNode;
+        while (anc && anc !== paraEl) {
+            if (anc.nodeName === 'w:del' || anc.nodeName === 'w:instrText') { skip = true; break; }
+            anc = anc.parentNode;
+        }
+        if (skip) continue;
+
+        const text = t.textContent || '';
+        nodes.push(t);
+        spans.push({ node: t, start: cursor, end: cursor + text.length });
+        full += text;
+        cursor += text.length;
+    }
+
+    return { spans, full };
+}
+
+/**
+ * Replace every occurrence of `originalText` with `placeholder` inside one
+ * paragraph element, matching across run boundaries. Returns the hit count.
+ *
+ * Mirrors _replace_in_paragraph() in main.py. The previous regex-based
+ * implementation only handled the case where the search text equalled the
+ * ENTIRE paragraph, and it then rebuilt the paragraph from scratch — silently
+ * deleting every other word in that paragraph.
+ */
+function _replaceInParagraphEl(paraEl, originalText, placeholder) {
+    const needle = normalizeForMatch(originalText);
+    if (!needle) return 0;
+
+    let count = 0;
+    for (let guard = 0; guard < 200; guard++) {
+        const { spans, full } = _collectParagraphTextNodes(paraEl);
+        if (!full) return count;
+
+        const { normalized, map } = _normalizeWithMap(full);
+        const pos = normalized.indexOf(needle);
+        if (pos === -1) return count;
+
+        const start = map[pos];
+        const end = map[pos + needle.length - 1] + 1;
+
+        const touched = spans.filter(s => s.start < end && s.end > start);
+        if (touched.length === 0) return count;
+
+        const first = touched[0];
+        const before = (first.node.textContent || '').slice(0, start - first.start);
+        const last = touched[touched.length - 1];
+        const after = (last.node.textContent || '').slice(end - last.start);
+
+        if (touched.length === 1) {
+            first.node.textContent = before + placeholder + after;
+        } else {
+            first.node.textContent = before + placeholder;
+            for (let i = 1; i < touched.length - 1; i++) touched[i].node.textContent = '';
+            last.node.textContent = after;
+        }
+
+        for (const s of touched) s.node.setAttribute('xml:space', 'preserve');
+        count++;
+    }
+    return count;
+}
+
+/**
+ * Replace text in Word document XML (browser fallback, no Python backend).
+ *
+ * Uses DOM parsing rather than regex so that matches can never corrupt tags or
+ * attribute values, and so a phrase split over several runs is still found.
  */
 function replaceTextInDocXml(xmlStr, originalText, placeholder) {
-    // Normalize the search text to handle whitespace differences
-    const normalizedOriginal = normalizeText(originalText);
+    if (!originalText || !placeholder) return xmlStr;
 
-    // Case 1: Try exact match first (including XML-escaped)
-    const xmlEscaped = xmlEscape(originalText);
-    if (xmlStr.includes(xmlEscaped)) {
-        return xmlStr.split(xmlEscaped).join(placeholder);
-    }
-    if (xmlStr.includes(originalText)) {
-        return xmlStr.split(originalText).join(placeholder);
-    }
+    try {
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(xmlStr, 'application/xml');
 
-    // Case 2: Try normalized match within single <w:t> element
-    // Find all <w:t> elements and check if normalized content matches
-    let replaced = false;
-    const result = xmlStr.replace(/<w:t([^>]*)>([\s\S]*?)<\/w:t>/g, (match, attrs, content) => {
-        if (replaced) return match;
-        const normalizedContent = normalizeText(content);
-        if (normalizedContent === normalizedOriginal) {
-            replaced = true;
-            return `<w:t${attrs}>${xmlEscape(placeholder)}</w:t>`;
+        if (doc.getElementsByTagName('parsererror').length > 0) {
+            console.warn('[v0] replaceTextInDocXml: XML parse failed, leaving document unchanged');
+            return xmlStr;
         }
-        return match;
-    });
-    if (replaced) return result;
 
-    // Case 3: Text spans multiple runs within a paragraph
-    // Process paragraph by paragraph
-    return xmlStr.replace(/<w:p[ >][\s\S]*?<\/w:p>/g, para => {
-        // Concatenate all text from <w:t> elements in this paragraph
-        let paraText = '';
-        const tMatches = [...para.matchAll(/<w:t[^>]*>([\s\S]*?)<\/w:t>/g)];
-        tMatches.forEach(m => { paraText += m[1]; });
+        let total = 0;
+        for (const para of doc.getElementsByTagName('w:p')) {
+            total += _replaceInParagraphEl(para, originalText, placeholder);
+        }
 
-        // Try normalized match
-        if (normalizeText(paraText) !== normalizedOriginal) return para;
-
-        // Merge: rebuild paragraph with one run containing the replaced text
-        const newText = placeholder;
-
-        // Preserve paragraph tag and paragraph properties
-        const pTagM = para.match(/^<w:p(\b[^>]*)>/);
-        const pTag = pTagM ? `<w:p${pTagM[1]}>` : '<w:p>';
-        const pPrM = para.match(/<w:pPr>[\s\S]*?<\/w:pPr>/);
-        const pPr = pPrM ? pPrM[0] : '';
-
-        // Get run properties from first run (for font/size preservation)
-        const rPrM = para.match(/<w:r\b[^>]*>[\s\S]*?(<w:rPr>[\s\S]*?<\/w:rPr>)/);
-        const rPr = rPrM ? rPrM[1] : '';
-
-        return `${pTag}${pPr}<w:r>${rPr}<w:t xml:space="preserve">${xmlEscape(newText)}</w:t></w:r></w:p>`;
-    });
+        if (total === 0) return xmlStr;
+        return new XMLSerializer().serializeToString(doc);
+    } catch (e) {
+        console.warn('[v0] replaceTextInDocXml failed:', e);
+        return xmlStr;
+    }
 }
 
 /**
@@ -3346,6 +3580,22 @@ async function creatorSaveTemplate() {
 
         if (!res.ok) {
             throw new Error(res.error || 'Backend save failed');
+        }
+
+        // Report placeholders the backend could not locate, instead of silently
+        // claiming the save fully succeeded.
+        const unmatched = res.unmatched || [];
+        if (unmatched.length > 0) {
+            hideLoading();
+            await showConfirm({
+                title: '⚠️ بعض المتغيرات لم تُطبَّق',
+                message:
+                    `تم حفظ القالب، لكن لم يتم العثور على النص الأصلي للمتغيرات التالية ` +
+                    `داخل المستند:<br><br><strong>${unmatched.join('، ')}</strong><br><br>` +
+                    `أعد تحديد النص لهذه المتغيرات ثم احفظ مرة أخرى.`,
+                buttons: [{ label: 'حسناً', value: 'ok' }],
+            });
+            showLoading('Saving…');
         }
 
         // Update state with the saved template
@@ -3592,7 +3842,7 @@ async function syncDataAutomatically() {
     } catch (e) {
         hideLoading();
         console.error('[syncDataAutomatically] Exception:', e);
-        toast(`خطأ في المزامنة: ${e.message}`, 'error', 7000);
+        toast(`خطأ في المزام��ة: ${e.message}`, 'error', 7000);
     }
 }
 

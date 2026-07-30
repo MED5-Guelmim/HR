@@ -14,6 +14,116 @@ import json
 import base64
 import socket
 import shutil
+import unicodedata
+
+# ── OOXML namespaces ──────────────────────────────────────────────────────────
+W_NS   = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
+XML_NS = 'http://www.w3.org/XML/1998/namespace'
+XML_SPACE = f'{{{XML_NS}}}space'
+
+
+def wq(tag: str) -> str:
+    """Qualify a tag name with the WordprocessingML namespace."""
+    return f'{{{W_NS}}}{tag}'
+
+
+def _is_content_part(filename: str) -> bool:
+    """
+    True for the DOCX parts that hold user-visible paragraph text.
+
+    Headers and footers are included because official attestations put the
+    school/ministry letterhead there, and placeholders assigned inside a header
+    previously never got replaced.
+    """
+    if filename == 'word/document.xml':
+        return True
+    base = os.path.basename(filename)
+    return (
+        filename.startswith('word/')
+        and filename.endswith('.xml')
+        and (base.startswith('header') or base.startswith('footer'))
+    )
+
+
+# Invisible characters that must never take part in text matching.
+# Word sprinkles bidi controls and tatweel through Arabic runs, and they are
+# impossible for the user to reproduce when they select text in the preview.
+_INVISIBLE_CPS = frozenset([
+    0x200B,  # zero width space
+    0x200C,  # zero width non-joiner
+    0x200D,  # zero width joiner
+    0x200E,  # left-to-right mark
+    0x200F,  # right-to-left mark
+    0x202A, 0x202B, 0x202C, 0x202D, 0x202E,  # bidi embedding/override
+    0x2066, 0x2067, 0x2068, 0x2069,          # bidi isolates
+    0x061C,  # arabic letter mark
+    0xFEFF,  # BOM / zero width no-break space
+    0x0640,  # tatweel (kashida) — purely decorative elongation
+])
+
+
+def normalize_for_match(text: str):
+    """
+    Build a match-friendly projection of `text` together with an index map back
+    into the ORIGINAL string.
+
+    Returns (normalized, index_map) where index_map[i] is the offset in `text`
+    of the character that produced normalized[i]. The index map is what lets us
+    slice the original XML text precisely even though we matched on a cleaned-up
+    version of it.
+
+    Normalization performed:
+      * drop bidi control characters, joiners and tatweel
+      * drop Arabic harakat / combining marks (Mn category)
+      * collapse every run of whitespace to a single space
+      * fold Arabic presentation forms to their canonical letters (NFKC)
+      * casefold Latin so French matching is case-insensitive
+    """
+    out = []
+    index_map = []
+    prev_was_space = False
+
+    for i, ch in enumerate(text):
+        cp = ord(ch)
+
+        if cp in _INVISIBLE_CPS:
+            continue
+
+        if ch.isspace() or cp == 0x00A0:
+            if prev_was_space:
+                continue
+            out.append(' ')
+            index_map.append(i)
+            prev_was_space = True
+            continue
+
+        prev_was_space = False
+
+        # Fold presentation forms (ﻻ, ﷲ, ligatures) to canonical letters.
+        # Only accept 1:1 mappings so the index map stays exact.
+        folded = unicodedata.normalize('NFKC', ch)
+        if len(folded) == 1:
+            ch = folded
+
+        # Drop combining marks (harakat, shadda, sukun...)
+        if unicodedata.category(ch) == 'Mn':
+            continue
+
+        lowered = ch.casefold()
+        if len(lowered) == 1:
+            ch = lowered
+
+        out.append(ch)
+        index_map.append(i)
+
+    return ''.join(out), index_map
+
+
+def normalize_query(text: str) -> str:
+    """Normalize a search string with the same rules (no index map needed)."""
+    normalized, _ = normalize_for_match(text)
+    return normalized.strip()
+
 
 # Selenium sync module (optional — gracefully degrades if selenium isn't installed)
 try:
@@ -326,42 +436,11 @@ class Api:
                     for item in zin.infolist():
                         data = zin.read(item.filename)
 
-                        if item.filename == 'word/document.xml':
-                            # Parse and clean the main document XML
+                        if _is_content_part(item.filename):
+                            # Clean the body plus every header/footer, so text in
+                            # letterheads is normalized the same way.
                             tree = etree.fromstring(data)
-
-                            # ── Step 1: Strip metadata elements ──────────────────
-                            # Remove proofErr (spelling/grammar error markers)
-                            for proof in tree.iter(qn('proofErr')):
-                                parent = tree.getparent()
-                                if parent is not None:
-                                    parent.remove(proof)
-
-                            # Remove rsid tracking markers (revision IDs)
-                            for elem in tree.iter():
-                                for attr in list(elem.attrib):
-                                    if attr.endswith('}rsidP') or attr.endswith('}rsidR') or attr.endswith('}rsidRPr'):
-                                        del elem.attrib[attr]
-
-                            # Remove rsidR, rsidRPr, rsidP from rPr and pPr children
-                            for tag in ('rPr', 'pPr'):
-                                for parent in tree.iter(qn(tag)):
-                                    for attr in list(parent.attrib):
-                                        if 'rsid' in attr.lower():
-                                            del parent.attrib[attr]
-
-                            # ── Step 2: Merge adjacent runs with identical formatting ──
-                            body = tree.find(qn('body'))
-                            if body is not None:
-                                for para in body.iter(qn('p')):
-                                    self._merge_paragraph_runs(para, qn)
-
-                            # ── Step 3: Normalize whitespace in text runs ──────────
-                            for t in tree.iter(qn('t')):
-                                if t.text:
-                                    # Collapse multiple spaces, preserve single spaces
-                                    t.text = ' '.join(t.text.split())
-
+                            self._clean_document_tree(tree)
                             data = etree.tostring(tree, xml_declaration=True,
                                                  encoding='UTF-8', standalone=True)
 
@@ -384,75 +463,246 @@ class Api:
                     except OSError:
                         pass
 
-    def _merge_paragraph_runs(self, para, qn):
+    def _merge_paragraph_runs(self, para, qn=None):
         """
-        Merge consecutive <w:r> elements within a paragraph that have
-        identical formatting (same rPr). Text content is concatenated.
+        Merge consecutive <w:r> elements within a paragraph that carry identical
+        formatting, concatenating their text.
+
+        This only reduces run count as an optimisation — correctness of
+        replacement no longer depends on it, because _replace_in_paragraph()
+        matches across run boundaries regardless.
         """
-        children = list(para)
         i = 0
-        while i < len(children):
-            child = children[i]
-            if child.tag != qn('r'):
+        while i < len(para) - 1:
+            child = para[i]
+            if child.tag != wq('r') or not self._is_plain_text_run(child):
                 i += 1
                 continue
 
-            # Look ahead for adjacent runs with same formatting
-            j = i + 1
-            while j < len(children):
-                next_child = children[j]
-                if next_child.tag != qn('r'):
+            # Repeatedly absorb the following run while it is mergeable.
+            while i + 1 < len(para):
+                nxt = para[i + 1]
+                if nxt.tag != wq('r') or not self._is_plain_text_run(nxt):
+                    break
+                if not self._rpr_equal(child.find(wq('rPr')), nxt.find(wq('rPr'))):
                     break
 
-                # Compare rPr (formatting) of both runs
-                rPr_i = child.find(qn('rPr'))
-                rPr_j = next_child.find(qn('rPr'))
+                t_i = child.find(wq('t'))
+                t_j = nxt.find(wq('t'))
+                if t_i is None or t_j is None:
+                    break
 
-                # If both have no rPr, or both have identical rPr, merge them
-                if self._rpr_equal(rPr_i, rPr_j, qn):
-                    # Get text from both runs
-                    t_i = child.find(qn('t'))
-                    t_j = next_child.find(qn('t'))
-
-                    if t_i is not None and t_j is not None:
-                        # Preserve space attribute handling
-                        space_i = t_i.get(f'{{{qn("")}}}space') if t_i is not None else None
-                        space_j = t_j.get(f'{{{qn("")}}}space') if t_j is not None else None
-
-                        # Append text
-                        if t_i.text is None:
-                            t_i.text = ''
-                        if t_j.text is not None:
-                            t_i.text += t_j.text
-
-                    # Remove the next run
-                    para.remove(next_child)
-                    children.pop(j)
-                else:
-                    j += 1
+                t_i.text = (t_i.text or '') + (t_j.text or '')
+                # Concatenated text may now have meaningful leading/trailing
+                # spaces, so preservation must be explicit.
+                t_i.set(XML_SPACE, 'preserve')
+                para.remove(nxt)
 
             i += 1
 
-    def _rpr_equal(self, rPr_a, rPr_b, qn):
-        """Check if two rPr elements have identical formatting."""
+    def _is_plain_text_run(self, run) -> bool:
+        """
+        True if the run is a simple text run safe to merge: exactly one <w:t>
+        and no fields, breaks, drawings, footnote refs or other payloads whose
+        position matters.
+        """
+        seen_t = False
+        for child in run:
+            tag = child.tag
+            if tag == wq('rPr'):
+                continue
+            if tag == wq('t'):
+                if seen_t:
+                    return False
+                seen_t = True
+                continue
+            return False
+        return seen_t
+
+    def _rpr_equal(self, rPr_a, rPr_b) -> bool:
+        """Check if two rPr elements describe identical formatting."""
         if rPr_a is None and rPr_b is None:
             return True
         if rPr_a is None or rPr_b is None:
             return False
 
-        # Compare all child elements of rPr (formatting properties)
-        def get_rpr_key(elem):
-            if elem is None:
-                return None
+        def key(elem):
             children = []
             for child in elem:
-                tag = child.tag.split('}')[1] if '}' in child.tag else child.tag
-                # Include attribute values for precise comparison
-                attrs = dict(child.attrib)
-                children.append((tag, attrs))
-            return tuple(sorted(children, key=lambda x: x[0]))
+                tag = child.tag.split('}')[-1]
+                children.append((tag, tuple(sorted(child.attrib.items()))))
+            return tuple(sorted(children))
 
-        return get_rpr_key(rPr_a) == get_rpr_key(rPr_b)
+        return key(rPr_a) == key(rPr_b)
+
+    # ── Document cleaning ─────────────────────────────────────────────────────
+
+    def _clean_document_tree(self, tree) -> None:
+        """
+        Clean a parsed document/header/footer tree in place.
+
+        1. Remove <w:proofErr> markers. These are the single biggest cause of run
+           fragmentation in Arabic documents, because Word's spellchecker flags
+           almost every Arabic word and wraps it in proofErr boundaries.
+        2. Strip rsid revision-tracking attributes.
+        3. Merge adjacent identically-formatted runs.
+
+        Whitespace is deliberately NOT collapsed here. The previous
+        implementation ran ' '.join(t.text.split()) on every <w:t>
+        independently, which stripped the leading/trailing spaces that separate
+        adjacent runs and glued neighbouring words together ("يشهد " + "السيد"
+        became "يشهدالسيد"). Whitespace is now only normalized inside the
+        transient matching projection, never in the saved document.
+        """
+        # 1. proofErr — note the parent is the proofErr's own parent, not the root.
+        for proof in list(tree.iter(wq('proofErr'))):
+            parent = proof.getparent()
+            if parent is not None:
+                parent.remove(proof)
+
+        # Also drop soft-hyphen and optional-break hints that fragment runs.
+        for tag in ('softHyphen', 'noBreakHyphen'):
+            for el in list(tree.iter(wq(tag))):
+                parent = el.getparent()
+                if parent is not None and tag == 'softHyphen':
+                    parent.remove(el)
+
+        # 2. rsid attributes
+        for elem in tree.iter():
+            for attr in list(elem.attrib):
+                if 'rsid' in attr.lower():
+                    del elem.attrib[attr]
+
+        # 3. merge runs in every paragraph
+        for para in tree.iter(wq('p')):
+            self._merge_paragraph_runs(para)
+
+    # ── Cross-run text replacement ────────────────────────────────────────────
+
+    def _collect_text_nodes(self, para):
+        """
+        Collect the paragraph's visible <w:t> nodes in document order, along
+        with a flattened text buffer and the span each node occupies in it.
+
+        Skips text that must not be treated as body content:
+          * <w:instrText>  — field instruction codes
+          * anything inside <w:del> — deleted tracked-change text
+        Returns (full_text, spans) where spans is [(node, start, end), ...].
+        """
+        spans = []
+        pieces = []
+        cursor = 0
+
+        for node in para.iter(wq('t')):
+            # Reject nodes living inside deleted tracked changes.
+            ancestor = node.getparent()
+            skip = False
+            while ancestor is not None and ancestor is not para:
+                if ancestor.tag == wq('del'):
+                    skip = True
+                    break
+                ancestor = ancestor.getparent()
+            if skip:
+                continue
+
+            text = node.text or ''
+            spans.append((node, cursor, cursor + len(text)))
+            pieces.append(text)
+            cursor += len(text)
+
+        return ''.join(pieces), spans
+
+    def _replace_in_paragraph(self, para, original: str, placeholder: str) -> int:
+        """
+        Replace every occurrence of `original` inside a paragraph with
+        `placeholder`, matching ACROSS run boundaries.
+
+        This is the heart of the fix. The old implementation tested
+        `original in t.text` for each <w:t> in isolation, so any phrase that
+        Word had split over several runs — which is the normal case for Arabic,
+        and for every multi-word selection — was never found. The save then
+        reported success while changing nothing.
+
+        Strategy:
+          1. Flatten the paragraph's text nodes into one buffer, remembering
+             which node owns which character range.
+          2. Match on a normalized projection of that buffer (bidi marks,
+             tatweel, harakat and whitespace differences neutralised), then map
+             the hit back to exact original offsets.
+          3. Write the placeholder into the FIRST node the match touches and
+             truncate/clear the rest. Keeping the placeholder in the first
+             touched node means it inherits that run's formatting and stays at
+             the correct position in the paragraph.
+
+        Returns the number of replacements made.
+        """
+        needle = normalize_query(original)
+        if not needle:
+            return 0
+
+        count = 0
+        # Re-flatten after each replacement so offsets are always valid.
+        # Bounded to avoid any chance of a pathological loop.
+        for _ in range(200):
+            full, spans = self._collect_text_nodes(para)
+            if not full:
+                return count
+
+            norm, index_map = normalize_for_match(full)
+            pos = norm.find(needle)
+            if pos == -1:
+                return count
+
+            # Map the normalized hit back onto the original buffer.
+            start = index_map[pos]
+            end = index_map[pos + len(needle) - 1] + 1
+
+            touched = [(n, s, e) for (n, s, e) in spans if s < end and e > start]
+            if not touched:
+                return count
+
+            first_node, first_start, _first_end = touched[0]
+            before = (first_node.text or '')[: start - first_start]
+
+            last_node, last_start, _last_end = touched[-1]
+            after = (last_node.text or '')[end - last_start:]
+
+            if len(touched) == 1:
+                first_node.text = before + placeholder + after
+            else:
+                first_node.text = before + placeholder
+                for node, _s, _e in touched[1:-1]:
+                    node.text = ''
+                last_node.text = after
+
+            for node, _s, _e in touched:
+                node.set(XML_SPACE, 'preserve')
+
+            count += 1
+
+        return count
+
+    def _apply_replacements(self, tree, replacements) -> dict:
+        """
+        Apply every replacement across all paragraphs of a tree.
+        Returns {placeholder: hit_count}.
+        """
+        tallies = {}
+        paragraphs = list(tree.iter(wq('p')))
+
+        for rep in replacements:
+            original = (rep.get('original') or '').strip()
+            placeholder = (rep.get('placeholder') or '').strip()
+            if not original or not placeholder:
+                continue
+
+            hits = 0
+            for para in paragraphs:
+                hits += self._replace_in_paragraph(para, original, placeholder)
+
+            tallies[placeholder] = tallies.get(placeholder, 0) + hits
+
+        return tallies
 
     def save_template_secure(self, name: str, docx_b64: str, replacements: list) -> dict:
         """
@@ -492,93 +742,39 @@ class Api:
                     for item in zin.infolist():
                         data = zin.read(item.filename)
 
-                        if item.filename == 'word/document.xml':
+                        if _is_content_part(item.filename):
                             tree = etree.fromstring(data)
-
-                            # Strip proofErr
-                            for proof in tree.iter(qn('proofErr')):
-                                parent = tree.getparent()
-                                if parent is not None:
-                                    parent.remove(proof)
-
-                            # Strip rsid attributes
-                            for elem in tree.iter():
-                                for attr in list(elem.attrib):
-                                    if 'rsid' in attr.lower():
-                                        del elem.attrib[attr]
-
-                            # Merge runs
-                            body = tree.find(qn('body'))
-                            if body is not None:
-                                for para in body.iter(qn('p')):
-                                    self._merge_paragraph_runs(para, qn)
-
-                            # Normalize whitespace
-                            for t in tree.iter(qn('t')):
-                                if t.text:
-                                    t.text = ' '.join(t.text.split())
-
+                            self._clean_document_tree(tree)
                             data = etree.tostring(tree, xml_declaration=True,
                                                  encoding='UTF-8', standalone=True)
 
                         zout.writestr(item, data)
 
-            # Step 2: Apply replacements
+            # Step 2: Apply replacements across body, headers and footers
+            tallies = {}
             with zipfile.ZipFile(tmp_clean, 'r') as zin:
                 with zipfile.ZipFile(tmp_result, 'w', zipfile.ZIP_DEFLATED) as zout:
                     for item in zin.infolist():
                         data = zin.read(item.filename)
 
-                        if item.filename == 'word/document.xml':
+                        if _is_content_part(item.filename):
                             tree = etree.fromstring(data)
-
-                            for rep in replacements:
-                                original = rep.get('original', '')
-                                placeholder = rep.get('placeholder', '')
-                                if not original or not placeholder:
-                                    continue
-
-                                # Normalize for matching
-                                norm_orig = ' '.join(original.split())
-
-                                # Find and replace in text runs
-                                for t in tree.iter(qn('t')):
-                                    if t.text and norm_orig in t.text:
-                                        # Split the run at the match and insert placeholder
-                                        idx = t.text.index(norm_orig)
-                                        before = t.text[:idx]
-                                        after = t.text[idx + len(norm_orig):]
-
-                                        # Get parent run and its formatting
-                                        r = t.getparent()
-                                        p = r.getparent()
-                                        rPr = r.find(qn('rPr'))
-
-                                        # Create replacement run with placeholder
-                                        new_r = etree.SubElement(p, qn('r'))
-                                        if rPr is not None:
-                                            new_r.append(etree.fromstring(etree.tostring(rPr)))
-
-                                        new_t = etree.SubElement(new_r, qn('t'))
-                                        new_t.text = placeholder
-                                        new_t.set(f'{{{NS}}}space', 'preserve')
-
-                                        # If there's text after, create another run
-                                        if after:
-                                            after_r = etree.SubElement(p, qn('r'))
-                                            if rPr is not None:
-                                                after_r.append(etree.fromstring(etree.tostring(rPr)))
-                                            after_t = etree.SubElement(after_r, qn('t'))
-                                            after_t.text = after
-                                            after_t.set(f'{{{NS}}}space', 'preserve')
-
-                                        # Clear original text
-                                        t.text = before if before else None
-
+                            part_tallies = self._apply_replacements(tree, replacements)
+                            for ph, n in part_tallies.items():
+                                tallies[ph] = tallies.get(ph, 0) + n
                             data = etree.tostring(tree, xml_declaration=True,
                                                  encoding='UTF-8', standalone=True)
 
                         zout.writestr(item, data)
+
+            # Report which placeholders never matched so the UI can stop claiming
+            # success when nothing was actually substituted.
+            requested = [
+                (r.get('placeholder') or '').strip()
+                for r in replacements
+                if (r.get('placeholder') or '').strip() and (r.get('original') or '').strip()
+            ]
+            unmatched = sorted({ph for ph in requested if tallies.get(ph, 0) == 0})
 
             # Step 3: Save to template directory
             safe_name = os.path.basename(name)
@@ -588,7 +784,14 @@ class Api:
 
             shutil.copy2(tmp_result, save_path)
 
-            return {'ok': True, 'name': safe_name, 'path': save_path}
+            return {
+                'ok': True,
+                'name': safe_name,
+                'path': save_path,
+                'applied': tallies,
+                'unmatched': unmatched,
+                'total_applied': sum(tallies.values()),
+            }
 
         except Exception as e:
             return {'ok': False, 'error': str(e)}
@@ -758,7 +961,7 @@ class Api:
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  Local HTTP server — serves the web/ folder
-# ══════════════════════════════════════════════════════════════════════════════
+# ═══════════════���══════════════════════════════════════════════════════════════
 class SilentHandler(http.server.SimpleHTTPRequestHandler):
     """Serve files from web/ directory, suppress access logs."""
 
